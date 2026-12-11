@@ -1,12 +1,13 @@
 <?php
 
+
 namespace App\Http\Controllers;
 
 use Illuminate\Http\Request;
 use App\Models\Kunjungan;
 use App\Exports\RiwayatExport;
+use App\Support\ProgramStudi;
 use Maatwebsite\Excel\Facades\Excel;
-use App\Models\Mahasiswa;
 
 class RiwayatController extends Controller
 {
@@ -15,47 +16,38 @@ class RiwayatController extends Controller
         $request->validate([
             'search' => 'nullable|string|max:255',
             'tanggal' => 'nullable|date',
-            'prodi' => 'nullable|string|max:255',
+            'prodi' => 'nullable|in:teknik-industri,teknik-informatika,dkv,bisnis-digital,manajemen-ritel',
         ]);
 
         $query = Kunjungan::with('mahasiswa');
 
-        // Filter berdasarkan program studi. Snapshot diprioritaskan agar
-        // riwayat lama tetap akurat meskipun data mahasiswa diperbarui.
-        if ($request->filled('prodi')) {
-            $prodi = $request->prodi;
-
-            $query->where(function ($q) use ($prodi) {
-                $q->where('kunjungans.program_studi_snapshot', $prodi)
-                  ->orWhere(function ($fallback) use ($prodi) {
-                      $fallback->where(function ($snapshot) {
-                          $snapshot->whereNull('kunjungans.program_studi_snapshot')
-                                   ->orWhere('kunjungans.program_studi_snapshot', '');
-                      })->whereHas('mahasiswa', function ($studentQuery) use ($prodi) {
-                          $studentQuery->where('program_studi', $prodi);
-                      });
-                  });
-            });
-        }
-
-        // Pencarian berdasarkan NIM atau nama
+        // Pencarian NIM atau nama.
         if ($request->filled('search')) {
             $search = $request->search;
 
             $query->where(function ($q) use ($search) {
                 $q->where('kunjungans.nim_snapshot', 'like', "%{$search}%")
-                  ->orWhere('kunjungans.nama_snapshot', 'like', "%{$search}%")
-                  ->orWhereHas('mahasiswa', function ($studentQuery) use ($search) {
-                      $studentQuery->where('nim', 'like', "%{$search}%")
-                          ->orWhere('nama', 'like', "%{$search}%");
-                  });
+                    ->orWhere('kunjungans.nama_snapshot', 'like', "%{$search}%")
+                    ->orWhereHas('mahasiswa', function ($studentQuery) use ($search) {
+                        $studentQuery->where('nim', 'like', "%{$search}%")
+                            ->orWhere('nama', 'like', "%{$search}%");
+                    });
             });
         }
 
-        // Filter berdasarkan tanggal
+        // Filter tanggal.
         if ($request->filled('tanggal')) {
-            $query->whereDate('tanggal_kunjungan', $request->tanggal);
+            $query->whereDate(
+                'tanggal_kunjungan',
+                $request->tanggal
+            );
         }
+
+        // Filter jurusan.
+        $this->applyProgramStudiFilter(
+            $query,
+            $request->input('prodi')
+        );
 
         $riwayat = $query
             ->orderBy('tanggal_kunjungan', 'desc')
@@ -63,37 +55,94 @@ class RiwayatController extends Controller
             ->paginate(15)
             ->withQueryString();
 
-        // Ambil pilihan prodi dari data mahasiswa dan snapshot riwayat,
-        // sehingga pilihan lama tetap tersedia meskipun mahasiswa dihapus.
-        $daftarProdi = Mahasiswa::query()
-            ->whereNotNull('program_studi')
-            ->where('program_studi', '<>', '')
-            ->distinct()
-            ->orderBy('program_studi')
-            ->pluck('program_studi')
-            ->merge(
-                Kunjungan::query()
-                    ->whereNotNull('program_studi_snapshot')
-                    ->where('program_studi_snapshot', '<>', '')
-                    ->distinct()
-                    ->orderBy('program_studi_snapshot')
-                    ->pluck('program_studi_snapshot')
-            )
-            ->filter()
-            ->unique()
-            ->sort()
-            ->values();
+        $daftarProdi = ProgramStudi::OPTIONS;
 
-        return view('riwayat.index', compact('riwayat', 'daftarProdi'));
+        return view(
+            'riwayat.index',
+            compact('riwayat', 'daftarProdi')
+        );
     }
 
-    // Export data ke Excel
+    /**
+     * Filter berdasarkan snapshot atau data mahasiswa lama.
+     */
+    public static function applyProgramStudiFilter(
+        $query,
+        ?string $prodi
+    ) {
+        if (!$prodi || !isset(ProgramStudi::OPTIONS[$prodi])) {
+            return $query;
+        }
+
+        $aliases = ProgramStudi::aliases($prodi);
+
+        $snapshotColumn = ProgramStudi::sqlNormalized(
+            'kunjungans.program_studi_snapshot'
+        );
+
+        $mahasiswaColumn = ProgramStudi::sqlNormalized(
+            'mahasiswa.program_studi'
+        );
+
+        $placeholders = implode(
+            ',',
+            array_fill(0, count($aliases), '?')
+        );
+
+        return $query->where(function ($q) use (
+            $aliases,
+            $snapshotColumn,
+            $mahasiswaColumn,
+            $placeholders
+        ) {
+            // Snapshot kunjungan yang terisi.
+            $q->where(function ($snapshotQuery) use (
+                $aliases,
+                $snapshotColumn,
+                $placeholders
+            ) {
+                $snapshotQuery
+                    ->whereNotNull('kunjungans.program_studi_snapshot')
+                    ->where('kunjungans.program_studi_snapshot', '<>', '')
+                    ->whereRaw(
+                        "$snapshotColumn IN ($placeholders)",
+                        $aliases
+                    );
+            })
+
+            // Data kunjungan lama tanpa snapshot.
+            ->orWhere(function ($legacyQuery) use (
+                $aliases,
+                $mahasiswaColumn,
+                $placeholders
+            ) {
+                $legacyQuery
+                    ->where(function ($emptySnapshot) {
+                        $emptySnapshot
+                            ->whereNull('kunjungans.program_studi_snapshot')
+                            ->orWhere('kunjungans.program_studi_snapshot', '');
+                    })
+                    ->whereHas('mahasiswa', function ($studentQuery) use (
+                        $aliases,
+                        $mahasiswaColumn,
+                        $placeholders
+                    ) {
+                        $studentQuery->whereRaw(
+                            "$mahasiswaColumn IN ($placeholders)",
+                            $aliases
+                        );
+                    });
+            });
+        });
+    }
+
+    // Export Excel.
     public function export(Request $request)
     {
         $request->validate([
             'search' => 'nullable|string|max:255',
             'tanggal' => 'nullable|date',
-            'prodi' => 'nullable|string|max:255',
+            'prodi' => 'nullable|in:teknik-industri,teknik-informatika,dkv,bisnis-digital,manajemen-ritel',
         ]);
 
         return Excel::download(
@@ -106,4 +155,3 @@ class RiwayatController extends Controller
         );
     }
 }
-

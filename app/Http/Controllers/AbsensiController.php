@@ -66,6 +66,9 @@ class AbsensiController extends Controller
 
         Kunjungan::create([
             'mahasiswa_id' => $mahasiswa->id,
+            'nim_snapshot' => $mahasiswa->nim,
+            'nama_snapshot' => $mahasiswa->nama,
+            'program_studi_snapshot' => $mahasiswa->program_studi,
             'tanggal_kunjungan' => $tanggal,
             'jam_kunjungan' => $jam,
         ]);
